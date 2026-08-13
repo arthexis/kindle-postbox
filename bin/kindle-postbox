@@ -1,0 +1,920 @@
+#!/usr/bin/env python3
+"""Offline Kindle postbox daemon for USB backup and library exchange."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import grp
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+
+DEFAULT_BASE = Path(os.environ.get("KINDLE_POSTBOX_BASE", "/home/kindle/kindle-postbox"))
+DEFAULT_PUBLIC = Path(os.environ.get("KINDLE_POSTBOX_PUBLIC_LIBRARY", "/home/kindle/Bookshelf"))
+DEFAULT_TOMO_SOURCE = Path(os.environ.get("KINDLE_POSTBOX_TOMO_SOURCE", "/home/kindle/document.md"))
+DEFAULT_TOMO_PUBLIC_NAME = os.environ.get("KINDLE_POSTBOX_TOMO_PUBLIC_NAME", "DOCUMENT.txt")
+DEFAULT_TOMO_TITLE = os.environ.get("KINDLE_POSTBOX_TOMO_TITLE", "DOCUMENT")
+DEFAULT_TOMO_START_HEADING = os.environ.get("KINDLE_POSTBOX_TOMO_START_HEADING", "## Contents").strip().casefold()
+DEFAULT_INTERVAL = int(os.environ.get("KINDLE_POSTBOX_SCAN_INTERVAL", "15"))
+DEFAULT_OWNER = os.environ.get("KINDLE_POSTBOX_OWNER", "kindle")
+DEFAULT_GROUP = os.environ.get("KINDLE_POSTBOX_GROUP", "kindle")
+DEFAULT_USB_INVENTORY = Path(os.environ.get("KINDLE_POSTBOX_USB_INVENTORY", "/run/arthexis-usb/devices.json"))
+USB_CONSUMER = "kindle-postbox"
+DEFAULT_EXTENSIONS = tuple(
+    part.strip().lower()
+    for part in os.environ.get(
+        "KINDLE_POSTBOX_EXTENSIONS",
+        ".azw,.azw3,.azw4,.kfx,.kfx-zip,.mobi,.pdf,.epub,.txt,.rtf,.doc,.docx,.cbz,.cbr",
+    ).split(",")
+    if part.strip()
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class MountInfo:
+    target: Path
+    source: str
+    fstype: str
+    label: str = ""
+    uuid: str = ""
+    model: str = ""
+    serial: str = ""
+    mounted_by_daemon: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class CopyAction:
+    source: Path
+    destination: Path
+    reason: str
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def run(argv: list[str], timeout: int = 20) -> tuple[int, str]:
+    try:
+        result = subprocess.run(
+            argv,
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+        )
+    except FileNotFoundError:
+        return 127, f"not found: {argv[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, f"timed out after {timeout}s: {' '.join(argv)}"
+    return result.returncode, result.stdout.strip()
+
+
+def load_env_file(path: Path) -> None:
+    if not path.exists():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip())
+
+
+def load_json(path: Path, default: Any) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def exclusive_usb_claimed_elsewhere(source: str, consumer: str = USB_CONSUMER) -> bool:
+    state = load_json(DEFAULT_USB_INVENTORY, {"devices": []})
+    for device in state.get("devices") or []:
+        if device.get("path") != source:
+            continue
+        for claim in device.get("claims") or []:
+            if claim.get("exclusive") and claim.get("owner") != consumer:
+                return True
+    return False
+
+
+def is_non_kindle_removable(meta: dict[str, str]) -> bool:
+    label = meta.get("label", "").casefold()
+    model = meta.get("model", "").casefold()
+    serial = meta.get("serial", "").casefold()
+
+    if label in {"bootfs", "rootfs"}:
+        return True
+    if "usb card reader" in model:
+        excluded = {
+            value.strip().casefold()
+            for value in os.environ.get("KINDLE_POSTBOX_EXCLUDED_USB_SERIALS", "").split(",")
+            if value.strip()
+        }
+        return not excluded or serial in excluded
+    return False
+
+
+def atomic_write_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def append_jsonl(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(value, sort_keys=True))
+        handle.write("\n")
+
+
+def safe_relative(path: Path, root: Path) -> Path | None:
+    try:
+        rel = path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return None
+    if any(part in {"", ".", ".."} for part in rel.parts):
+        return None
+    return rel
+
+
+def book_files(root: Path, extensions: tuple[str, ...]) -> list[Path]:
+    if not root.exists():
+        return []
+    files: list[Path] = []
+    for current, dirs, names in os.walk(root):
+        current_path = Path(current)
+        dirs[:] = [
+            name
+            for name in dirs
+            if name not in {".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd", "system"}
+        ]
+        for name in names:
+            path = current_path / name
+            lower = name.lower()
+            if any(lower.endswith(ext) for ext in extensions):
+                files.append(path)
+    return sorted(files)
+
+
+def documents_dir(mount: Path) -> Path:
+    for name in ("documents", "Documents"):
+        candidate = mount / name
+        if candidate.is_dir():
+            return candidate
+    return mount / "documents"
+
+
+def has_kindle_shape(mount: Path) -> bool:
+    try:
+        if documents_dir(mount).is_dir():
+            return True
+        for marker in ("system", "audible"):
+            if (mount / marker).exists():
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def parse_lsblk() -> dict[str, dict[str, str]]:
+    code, output = run(
+        [
+            "lsblk",
+            "-J",
+            "-o",
+            "NAME,PATH,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,TRAN,MODEL,SERIAL,RM",
+        ],
+        timeout=20,
+    )
+    if code != 0:
+        return {}
+
+    try:
+        payload = json.loads(output)
+    except json.JSONDecodeError:
+        return {}
+
+    by_path: dict[str, dict[str, str]] = {}
+
+    def visit(node: dict[str, Any], parent: dict[str, Any] | None = None) -> None:
+        path = str(node.get("path") or "")
+        if path:
+            def field(name: str) -> str:
+                value = node.get(name)
+                if value not in (None, ""):
+                    return str(value)
+                if parent:
+                    parent_value = parent.get(name)
+                    if parent_value not in (None, ""):
+                        return str(parent_value)
+                return ""
+
+            merged = {
+                "label": field("label"),
+                "uuid": field("uuid"),
+                "model": field("model"),
+                "serial": field("serial"),
+                "tran": field("tran"),
+                "fstype": field("fstype"),
+                "rm": field("rm"),
+            }
+            by_path[path] = merged
+        for child in node.get("children") or []:
+            if isinstance(child, dict):
+                visit(child, node)
+
+    for device in payload.get("blockdevices") or []:
+        if isinstance(device, dict):
+            visit(device)
+    return by_path
+
+
+def mounted_filesystems() -> list[MountInfo]:
+    by_path = parse_lsblk()
+    code, output = run(["findmnt", "-J", "-l", "-o", "TARGET,SOURCE,FSTYPE"], timeout=20)
+    if code != 0:
+        return []
+    try:
+        payload = json.loads(output)
+    except json.JSONDecodeError:
+        return []
+
+    mounts: list[MountInfo] = []
+    for item in payload.get("filesystems") or []:
+        target = Path(str(item.get("target") or ""))
+        source = str(item.get("source") or "")
+        fstype = str(item.get("fstype") or "")
+        meta = by_path.get(source, {})
+        mounts.append(
+            MountInfo(
+                target=target,
+                source=source,
+                fstype=fstype,
+                label=meta.get("label", ""),
+                uuid=meta.get("uuid", ""),
+                model=meta.get("model", ""),
+                serial=meta.get("serial", ""),
+            )
+        )
+    return mounts
+
+
+def unmounted_removable_partitions(base: Path) -> list[MountInfo]:
+    by_path = parse_lsblk()
+    candidates: list[MountInfo] = []
+    for path, meta in by_path.items():
+        if is_non_kindle_removable(meta):
+            continue
+        if meta.get("rm") not in {"1", "true", "True"} and meta.get("tran") != "usb":
+            continue
+        if not meta.get("fstype"):
+            continue
+        if meta.get("fstype") not in {"vfat", "exfat", "ntfs", "msdos", "fuseblk"}:
+            continue
+        if exclusive_usb_claimed_elsewhere(path):
+            continue
+        # Already-mounted partitions have a findmnt entry and will be handled there.
+        if any(m.source == path for m in mounted_filesystems()):
+            continue
+        name = Path(path).name.replace("/", "_")
+        target = base / "runtime-mounts" / name
+        candidates.append(
+            MountInfo(
+                target=target,
+                source=path,
+                fstype=meta.get("fstype", ""),
+                label=meta.get("label", ""),
+                uuid=meta.get("uuid", ""),
+                model=meta.get("model", ""),
+                serial=meta.get("serial", ""),
+                mounted_by_daemon=True,
+            )
+        )
+    return candidates
+
+
+def mount_candidate(mount: MountInfo, owner: str, group: str, dry_run: bool) -> MountInfo | None:
+    if not mount.mounted_by_daemon:
+        return mount
+    if dry_run:
+        return None
+    mount.target.mkdir(parents=True, exist_ok=True)
+    uid = pwd.getpwnam(owner).pw_uid
+    gid = grp.getgrnam(group).gr_gid
+    opts = f"rw,noexec,nosuid,nodev,uid={uid},gid={gid},umask=0077"
+    code, output = run(["mount", "-o", opts, mount.source, str(mount.target)], timeout=30)
+    if code != 0:
+        return None
+    return mount
+
+
+def unmount_if_needed(mount: MountInfo, dry_run: bool) -> None:
+    if not mount.mounted_by_daemon or dry_run:
+        return
+    run(["sync"], timeout=30)
+    run(["umount", str(mount.target)], timeout=30)
+
+
+def kindle_mounts(base: Path, owner: str, group: str, dry_run: bool) -> list[MountInfo]:
+    mounted = [
+        m
+        for m in mounted_filesystems()
+        if not exclusive_usb_claimed_elsewhere(m.source) and has_kindle_shape(m.target)
+    ]
+    mounted.extend(unmounted_removable_partitions(base))
+
+    results: list[MountInfo] = []
+    seen: set[str] = set()
+    for candidate in mounted:
+        mounted_candidate = mount_candidate(candidate, owner, group, dry_run)
+        if mounted_candidate is None:
+            continue
+        if not has_kindle_shape(mounted_candidate.target):
+            unmount_if_needed(mounted_candidate, dry_run)
+            continue
+        key = str(mounted_candidate.target)
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append(mounted_candidate)
+    return results
+
+
+def device_id(mount: MountInfo) -> str:
+    stable = "|".join(
+        [
+            mount.uuid,
+            mount.label,
+            mount.serial,
+            mount.model,
+            mount.source,
+            str(mount.target),
+        ]
+    )
+    return hashlib.sha256(stable.encode("utf-8")).hexdigest()[:16]
+
+
+def newer_or_different(src: Path, dest: Path) -> bool:
+    if not dest.exists():
+        return True
+    try:
+        src_stat = src.stat()
+        dest_stat = dest.stat()
+    except OSError:
+        return False
+    if src_stat.st_size != dest_stat.st_size:
+        return True
+    return src_stat.st_mtime > dest_stat.st_mtime + 1
+
+
+def same_or_newer(path: Path, other: Path) -> bool:
+    if not path.exists():
+        return False
+    if not other.exists():
+        return True
+    try:
+        return path.stat().st_mtime >= other.stat().st_mtime - 1
+    except OSError:
+        return False
+
+
+def copy_file(src: Path, dest: Path, dry_run: bool) -> bool:
+    if dry_run:
+        return True
+    tmp: Path | None = None
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            delete=False,
+            dir=dest.parent,
+            prefix=".kindle-postbox-",
+            suffix=".tmp",
+        ) as temp_file:
+            tmp = Path(temp_file.name)
+            with src.open("rb") as source_file:
+                shutil.copyfileobj(source_file, temp_file)
+        with contextlib.suppress(OSError):
+            shutil.copystat(src, tmp, follow_symlinks=False)
+        tmp.replace(dest)
+        tmp = None
+    except OSError as exc:
+        print(f"warning: failed to copy {src} -> {dest}: {exc}", file=sys.stderr)
+        return False
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+    return True
+
+
+def chown_path(path: Path, owner: str, group: str) -> None:
+    if os.geteuid() != 0:
+        return
+    try:
+        uid = pwd.getpwnam(owner).pw_uid
+        gid = grp.getgrnam(group).gr_gid
+        os.chown(path, uid, gid)
+    except (KeyError, OSError):
+        return
+
+
+def write_text_if_changed(path: Path, content: str, dry_run: bool) -> bool:
+    encoded = content.encode("utf-8")
+    try:
+        if path.read_bytes() == encoded:
+            return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    if dry_run:
+        return True
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(encoded)
+    tmp.replace(path)
+    return True
+
+
+def copy_if_different(src: Path, dest: Path, dry_run: bool) -> bool:
+    try:
+        source_bytes = src.read_bytes()
+        if dest.exists() and dest.read_bytes() == source_bytes:
+            return False
+    except OSError:
+        return False
+    if dry_run:
+        return True
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    tmp.write_bytes(source_bytes)
+    shutil.copystat(src, tmp, follow_symlinks=True)
+    tmp.replace(dest)
+    return True
+
+
+def strip_tome_prelude(markdown: str) -> list[str]:
+    lines = markdown.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if DEFAULT_TOMO_START_HEADING and line.strip().casefold() == DEFAULT_TOMO_START_HEADING:
+            start = index
+            break
+    if start is None:
+        for index, line in enumerate(lines):
+            if line.strip().casefold() == "## chronicle":
+                start = index
+                break
+    if start is None:
+        return lines
+    return lines[start:]
+
+
+def markdown_to_kindle_text(markdown: str) -> str:
+    lines = [DEFAULT_TOMO_TITLE, "=" * len(DEFAULT_TOMO_TITLE), ""]
+    in_fence = False
+    for raw_line in strip_tome_prelude(markdown):
+        line = raw_line.rstrip()
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and line.startswith("#"):
+            heading = line.lstrip("#").strip()
+            if heading:
+                lines.extend(["", heading.upper(), "-" * len(heading), ""])
+            continue
+        if not in_fence:
+            stripped = line.strip()
+            if re_match := _TABLE_SEPARATOR_RE.match(stripped):
+                _ = re_match
+                continue
+            if stripped.startswith("|") and stripped.endswith("|"):
+                cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+                line = " | ".join(cell for cell in cells if cell)
+            elif stripped.startswith("* "):
+                line = "- " + stripped[2:]
+            elif stripped.startswith("- "):
+                line = "- " + stripped[2:]
+            line = line.replace("`", "")
+            line = line.replace("**", "")
+        lines.append(line)
+    return "\n".join(lines).strip() + "\n"
+
+
+_TABLE_SEPARATOR_RE = re.compile(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$")
+
+
+def ensure_tomo_public_export(
+    base: Path,
+    public_library: Path,
+    source: Path,
+    public_name: str,
+    owner: str,
+    group: str,
+    dry_run: bool,
+) -> bool:
+    if not source.exists():
+        return False
+    content = markdown_to_kindle_text(source.read_text(encoding="utf-8"))
+    generated = base / "generated" / "kindle" / public_name
+    public_copy = public_library / public_name
+    changed = write_text_if_changed(generated, content, dry_run)
+    if changed and not dry_run:
+        chown_path(generated, owner, group)
+    copied = False
+    if dry_run:
+        copied = changed or not public_copy.exists()
+    else:
+        copied = copy_if_different(generated, public_copy, dry_run)
+        if copied:
+            chown_path(public_copy, owner, group)
+    return changed or copied
+
+
+def plan_copy(src: Path, dest: Path, reason: str, actions: list[CopyAction]) -> None:
+    if newer_or_different(src, dest):
+        actions.append(CopyAction(src, dest, reason))
+
+
+def owner_name(dev_id: str, registry: dict[str, Any]) -> str:
+    device = registry.setdefault("devices", {}).setdefault(dev_id, {})
+    return str(device.setdefault("owner", f"kindle-{dev_id[:8]}"))
+
+
+def device_paths(base: Path, dev_id: str) -> dict[str, Path]:
+    root = base / "devices" / dev_id
+    return {
+        "root": root,
+        "backup": root / "backup",
+        "library": root / "library",
+        "manifest": root / "manifest.json",
+    }
+
+
+def ensure_registry_device(
+    registry: dict[str, Any],
+    dev_id: str,
+    mount: MountInfo,
+) -> dict[str, Any]:
+    devices = registry.setdefault("devices", {})
+    device = devices.setdefault(dev_id, {})
+    device.setdefault("first_seen", now_iso())
+    device["last_seen"] = now_iso()
+    device["label"] = mount.label
+    device["uuid"] = mount.uuid
+    device["model"] = mount.model
+    device["serial"] = mount.serial
+    device["source"] = mount.source
+    device["last_mount"] = str(mount.target)
+    device.setdefault("owner", f"kindle-{dev_id[:8]}")
+    return device
+
+
+def update_manifest(manifest_path: Path, root: Path, extensions: tuple[str, ...], dry_run: bool) -> None:
+    entries: dict[str, Any] = {}
+    for path in book_files(root, extensions):
+        rel = safe_relative(path, root)
+        if rel is None:
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        entries[str(rel)] = {
+            "size": stat.st_size,
+            "mtime": stat.st_mtime,
+            "sha256": sha256_file(path),
+        }
+    if not dry_run:
+        atomic_write_json(manifest_path, {"updated_at": now_iso(), "books": entries})
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sync_one_kindle(
+    base: Path,
+    public_library: Path,
+    mount: MountInfo,
+    registry: dict[str, Any],
+    extensions: tuple[str, ...],
+    dry_run: bool,
+) -> tuple[str, list[CopyAction]]:
+    dev_id = device_id(mount)
+    ensure_registry_device(registry, dev_id, mount)
+    owner = owner_name(dev_id, registry)
+    paths = device_paths(base, dev_id)
+    paths["root"].mkdir(parents=True, exist_ok=True)
+    paths["backup"].mkdir(parents=True, exist_ok=True)
+    paths["library"].mkdir(parents=True, exist_ok=True)
+
+    docs = documents_dir(mount.target)
+    docs.mkdir(parents=True, exist_ok=True) if not dry_run else None
+
+    actions: list[CopyAction] = []
+    kindle_books = book_files(docs, extensions)
+    owner_library_empty = not any(book_files(paths["library"], extensions))
+
+    for src in kindle_books:
+        rel = safe_relative(src, docs)
+        if rel is None:
+            continue
+        plan_copy(src, paths["backup"] / rel, "backup-from-kindle", actions)
+        owner_dest = paths["library"] / rel
+        if owner_library_empty or newer_or_different(src, owner_dest):
+            plan_copy(src, owner_dest, "kindle-newer-to-owner-library", actions)
+
+    for src in book_files(public_library, extensions):
+        rel = safe_relative(src, public_library)
+        if rel is None:
+            continue
+        remote = docs / rel
+        if remote.exists() and same_or_newer(remote, src) and newer_or_different(remote, paths["library"] / rel):
+            plan_copy(remote, paths["library"] / rel, "kindle-newer-than-public-to-owner-library", actions)
+        plan_copy(src, remote, "public-library-to-kindle", actions)
+
+    for src in book_files(paths["library"], extensions):
+        rel = safe_relative(src, paths["library"])
+        if rel is None:
+            continue
+        plan_copy(src, docs / rel, "owner-library-to-kindle", actions)
+
+    return dev_id, actions
+
+
+def mingle_connected_owner_libraries(
+    base: Path,
+    connected_ids: list[str],
+    registry: dict[str, Any],
+    extensions: tuple[str, ...],
+) -> list[CopyAction]:
+    actions: list[CopyAction] = []
+    if len(connected_ids) < 2:
+        return actions
+
+    for src_id in connected_ids:
+        src_paths = device_paths(base, src_id)
+        for dst_id in connected_ids:
+            if src_id == dst_id:
+                continue
+            dst_paths = device_paths(base, dst_id)
+            for src in book_files(src_paths["library"], extensions):
+                rel = safe_relative(src, src_paths["library"])
+                if rel is None:
+                    continue
+                plan_copy(src, dst_paths["library"] / rel, "mingle-connected-owner-libraries", actions)
+    return actions
+
+
+def push_mingled_libraries_to_kindles(
+    base: Path,
+    mounts_by_id: dict[str, MountInfo],
+    extensions: tuple[str, ...],
+) -> list[CopyAction]:
+    actions: list[CopyAction] = []
+    for dev_id, mount in mounts_by_id.items():
+        docs = documents_dir(mount.target)
+        for src_id in mounts_by_id:
+            if src_id == dev_id:
+                continue
+            src_library = device_paths(base, src_id)["library"]
+            for src in book_files(src_library, extensions):
+                rel = safe_relative(src, src_library)
+                if rel is None:
+                    continue
+                plan_copy(src, docs / rel, "connected-owner-library-to-kindle", actions)
+    return actions
+
+
+def apply_actions(actions: list[CopyAction], dry_run: bool) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for action in actions:
+        if copy_file(action.source, action.destination, dry_run):
+            key = action.reason
+        else:
+            key = f"{action.reason}-failed"
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def scan_once(args: argparse.Namespace) -> dict[str, Any]:
+    base = args.base
+    public_library = args.public_library
+    registry_path = base / "state" / "registry.json"
+    events_path = base / "logs" / "events.jsonl"
+
+    registry = load_json(registry_path, {"version": 1, "devices": {}})
+    if args.fake_mount:
+        mounts = [
+            MountInfo(
+                target=path,
+                source=f"fake:{path}",
+                fstype="fake",
+                label=path.name,
+                uuid=hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12],
+                model="fake-kindle",
+                serial=path.name,
+            )
+            for path in args.fake_mount
+            if has_kindle_shape(path)
+        ]
+    else:
+        mounts = kindle_mounts(base, args.owner, args.group, args.dry_run)
+    all_actions: list[CopyAction] = []
+    connected_ids: list[str] = []
+    mounts_by_id: dict[str, MountInfo] = {}
+    pre_counts: dict[str, int] = {}
+
+    if mounts and ensure_tomo_public_export(
+        base,
+        public_library,
+        args.tomo_source,
+        args.tomo_public_name,
+        args.owner,
+        args.group,
+        args.dry_run,
+    ):
+        pre_counts["refresh-tomo-public-library"] = 1
+
+    try:
+        initial_actions: list[CopyAction] = []
+        for mount in mounts:
+            dev_id, actions = sync_one_kindle(
+                base,
+                public_library,
+                mount,
+                registry,
+                args.extensions,
+                args.dry_run,
+            )
+            connected_ids.append(dev_id)
+            mounts_by_id[dev_id] = mount
+            initial_actions.extend(actions)
+
+        all_actions.extend(initial_actions)
+        counts = apply_actions(initial_actions, args.dry_run)
+        for reason, count in pre_counts.items():
+            counts[reason] = counts.get(reason, 0) + count
+
+        mingle_actions = mingle_connected_owner_libraries(base, connected_ids, registry, args.extensions)
+        all_actions.extend(mingle_actions)
+        for reason, count in apply_actions(mingle_actions, args.dry_run).items():
+            counts[reason] = counts.get(reason, 0) + count
+
+        push_actions = push_mingled_libraries_to_kindles(base, mounts_by_id, args.extensions)
+        all_actions.extend(push_actions)
+        for reason, count in apply_actions(push_actions, args.dry_run).items():
+            counts[reason] = counts.get(reason, 0) + count
+
+        for dev_id in connected_ids:
+            paths = device_paths(base, dev_id)
+            update_manifest(paths["manifest"], paths["library"], args.extensions, args.dry_run)
+
+        registry["last_scan"] = now_iso()
+        registry["last_connected"] = connected_ids
+        if not args.dry_run:
+            atomic_write_json(registry_path, registry)
+            append_jsonl(
+                events_path,
+                {
+                    "at": now_iso(),
+                    "connected": connected_ids,
+                    "action_counts": counts,
+                    "dry_run": False,
+                },
+            )
+            chown_tree(base, args.owner, args.group)
+
+        return {
+            "at": now_iso(),
+            "connected": connected_ids,
+            "kindles_seen": len(connected_ids),
+            "actions": len(all_actions) + sum(pre_counts.values()),
+            "action_counts": counts,
+            "dry_run": args.dry_run,
+        }
+    finally:
+        for mount in mounts:
+            unmount_if_needed(mount, args.dry_run)
+
+
+def print_status(base: Path) -> None:
+    registry = load_json(base / "state" / "registry.json", {"devices": {}})
+    print(f"base: {base}")
+    print(f"registered_kindles: {len(registry.get('devices', {}))}")
+    print(f"last_scan: {registry.get('last_scan', 'never')}")
+    print(f"last_connected: {', '.join(registry.get('last_connected', [])) or 'none'}")
+    for dev_id, device in sorted((registry.get("devices") or {}).items()):
+        print(
+            f"- {dev_id} owner={device.get('owner')} "
+            f"label={device.get('label')} uuid={device.get('uuid')} "
+            f"last_seen={device.get('last_seen')}"
+        )
+
+
+def chown_tree(root: Path, owner: str, group: str) -> None:
+    if os.geteuid() != 0:
+        return
+    try:
+        uid = pwd.getpwnam(owner).pw_uid
+        gid = grp.getgrnam(group).gr_gid
+    except KeyError:
+        return
+    for current, dirs, files in os.walk(root):
+        for name in [".", *dirs, *files]:
+            path = Path(current) if name == "." else Path(current) / name
+            try:
+                os.chown(path, uid, gid)
+            except OSError:
+                continue
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--config", type=Path, default=DEFAULT_BASE / "config" / "postbox.env")
+    pre_args, _ = pre_parser.parse_known_args(argv)
+    load_env_file(pre_args.config)
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=pre_args.config)
+    parser.add_argument("--base", type=Path, default=Path(os.environ.get("KINDLE_POSTBOX_BASE", str(DEFAULT_BASE))))
+    parser.add_argument(
+        "--public-library",
+        type=Path,
+        default=Path(os.environ.get("KINDLE_POSTBOX_PUBLIC_LIBRARY", str(DEFAULT_PUBLIC))),
+    )
+    parser.add_argument("--interval", type=int, default=int(os.environ.get("KINDLE_POSTBOX_SCAN_INTERVAL", str(DEFAULT_INTERVAL))))
+    parser.add_argument("--owner", default=os.environ.get("KINDLE_POSTBOX_OWNER", DEFAULT_OWNER))
+    parser.add_argument("--group", default=os.environ.get("KINDLE_POSTBOX_GROUP", DEFAULT_GROUP))
+    parser.add_argument("--extensions", default=os.environ.get("KINDLE_POSTBOX_EXTENSIONS", ",".join(DEFAULT_EXTENSIONS)))
+    parser.add_argument("--tomo-source", type=Path, default=Path(os.environ.get("KINDLE_POSTBOX_TOMO_SOURCE", str(DEFAULT_TOMO_SOURCE))))
+    parser.add_argument("--tomo-public-name", default=os.environ.get("KINDLE_POSTBOX_TOMO_PUBLIC_NAME", DEFAULT_TOMO_PUBLIC_NAME))
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--status", action="store_true")
+    parser.add_argument("--fake-mount", type=Path, action="append", default=[])
+    args = parser.parse_args(argv)
+    args.extensions = tuple(
+        part.strip().lower()
+        for part in args.extensions.split(",")
+        if part.strip()
+    )
+    return args
+
+
+@contextlib.contextmanager
+def single_instance_lock(base: Path):
+    lock_path = base / "state" / "daemon.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("w", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv or sys.argv[1:])
+    args.base.mkdir(parents=True, exist_ok=True)
+    args.public_library.mkdir(parents=True, exist_ok=True)
+
+    if args.status:
+        print_status(args.base)
+        return 0
+
+    with single_instance_lock(args.base):
+        if args.once:
+            print(json.dumps(scan_once(args), indent=2, sort_keys=True))
+            return 0
+
+        while True:
+            summary = scan_once(args)
+            print(json.dumps(summary, sort_keys=True), flush=True)
+            time.sleep(max(1, args.interval))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

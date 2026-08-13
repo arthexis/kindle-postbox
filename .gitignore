@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+
+# Live runtime state and device data.
+devices/
+logs/
+state/
+generated/
+config/*.env
+
+# Large local fixture payloads.
+tests/**/BeginnersGuide*.pdf

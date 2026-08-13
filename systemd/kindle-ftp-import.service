@@ -1,0 +1,16 @@
+[Unit]
+Description=Import FTP Kindle uploads into the public Kindle library
+Documentation=file:/home/kindle/kindle-postbox/README.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=kindle
+Group=kindle
+EnvironmentFile=/home/kindle/kindle-postbox/config/ftp-kindle.env
+ExecStart=/home/kindle/kindle-postbox/bin/ftp-kindle-import --once
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadOnlyPaths=/srv/ftp/kindle
+ReadWritePaths=/home/kindle/Bookshelf /home/kindle/kindle-postbox/logs

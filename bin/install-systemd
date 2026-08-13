@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+install -Dm0644 \
+  /home/kindle/kindle-postbox/systemd/kindle-postbox.service \
+  /etc/systemd/system/kindle-postbox.service
+
+systemctl daemon-reload
+systemctl enable --now kindle-postbox.service
+systemctl --no-pager status kindle-postbox.service

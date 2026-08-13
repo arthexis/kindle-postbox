@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Import stable FTP Kindle uploads into the public Kindle library."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+
+DEFAULT_BASE = Path("/home/kindle/kindle-postbox")
+DEFAULT_CONFIG = DEFAULT_BASE / "config" / "ftp-kindle.env"
+DEFAULT_EXTENSIONS = (
+    ".azw",
+    ".azw3",
+    ".azw4",
+    ".kfx",
+    ".kfx-zip",
+    ".mobi",
+    ".pdf",
+    ".epub",
+    ".txt",
+    ".rtf",
+    ".doc",
+    ".docx",
+    ".cbz",
+    ".cbr",
+)
+IGNORED_DIRS = {".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd", "system"}
+TEMP_SUFFIXES = (".tmp", ".part", ".partial", ".crdownload", "~")
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def load_env_file(path: Path) -> None:
+    if not path.exists():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip())
+
+
+def parse_extensions(raw: str) -> tuple[str, ...]:
+    return tuple(part.strip().lower() for part in raw.split(",") if part.strip())
+
+
+def safe_relative(path: Path, root: Path) -> Path | None:
+    try:
+        rel = path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return None
+    if any(part in {"", ".", ".."} or part.startswith(".") for part in rel.parts):
+        return None
+    return rel
+
+
+def supported(path: Path, extensions: tuple[str, ...]) -> bool:
+    name = path.name.lower()
+    return any(name.endswith(ext) for ext in extensions)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def newer_or_different(src: Path, dest: Path) -> bool:
+    if not dest.exists():
+        return True
+    try:
+        src_stat = src.stat()
+        dest_stat = dest.stat()
+    except OSError:
+        return False
+    if src_stat.st_size != dest_stat.st_size:
+        return True
+    if src_stat.st_mtime > dest_stat.st_mtime + 1:
+        return True
+    return sha256_file(src) != sha256_file(dest)
+
+
+def iter_files(root: Path) -> list[Path]:
+    if not root.exists():
+        return []
+    files: list[Path] = []
+    for current, dirs, names in os.walk(root):
+        dirs[:] = [
+            name
+            for name in dirs
+            if name not in IGNORED_DIRS and not name.startswith(".")
+        ]
+        for name in names:
+            path = Path(current) / name
+            if name.startswith(".") or name.lower().endswith(TEMP_SUFFIXES):
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+            files.append(path)
+    return sorted(files)
+
+
+def append_jsonl(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(value, sort_keys=True))
+        handle.write("\n")
+
+
+def copy_if_stable(src: Path, dest: Path, dry_run: bool) -> str:
+    try:
+        before = src.stat()
+    except OSError:
+        return "source_gone"
+
+    if dry_run:
+        return "would_import"
+
+    tmp: Path | None = None
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            delete=False,
+            dir=dest.parent,
+            prefix=".ftp-kindle-import-",
+            suffix=".tmp",
+        ) as temp_file:
+            tmp = Path(temp_file.name)
+            with src.open("rb") as source_file:
+                shutil.copyfileobj(source_file, temp_file)
+
+        after = src.stat()
+        if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
+            return "changed_during_copy"
+
+        with contextlib.suppress(OSError):
+            shutil.copystat(src, tmp, follow_symlinks=False)
+        tmp.replace(dest)
+        tmp = None
+        return "imported"
+    except OSError as exc:
+        print(f"warning: failed to import {src} -> {dest}: {exc}", file=sys.stderr)
+        return "failed"
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+
+
+def import_once(
+    inbox: Path,
+    public_library: Path,
+    log_path: Path,
+    extensions: tuple[str, ...],
+    min_age_seconds: int,
+    dry_run: bool,
+) -> dict[str, Any]:
+    at = dt.datetime.now().astimezone()
+    counts: dict[str, int] = {}
+    imported: list[str] = []
+
+    def bump(key: str) -> None:
+        counts[key] = counts.get(key, 0) + 1
+
+    for src in iter_files(inbox):
+        rel = safe_relative(src, inbox)
+        if rel is None:
+            bump("skipped_unsafe_path")
+            continue
+        if not supported(src, extensions):
+            bump("skipped_unsupported")
+            continue
+        try:
+            stat = src.stat()
+        except OSError:
+            bump("source_gone")
+            continue
+        if stat.st_size <= 0:
+            bump("skipped_empty")
+            continue
+        age = at.timestamp() - stat.st_mtime
+        if age < min_age_seconds:
+            bump("skipped_waiting_for_stable_upload")
+            continue
+
+        dest = public_library / rel
+        if not newer_or_different(src, dest):
+            bump("unchanged")
+            continue
+
+        result = copy_if_stable(src, dest, dry_run)
+        bump(result)
+        if result in {"imported", "would_import"}:
+            imported.append(str(rel))
+
+    summary = {
+        "at": now_iso(),
+        "dry_run": dry_run,
+        "ftp_inbox": str(inbox),
+        "public_library": str(public_library),
+        "min_age_seconds": min_age_seconds,
+        "action_counts": counts,
+        "imported": imported[:25],
+        "imported_truncated": max(0, len(imported) - 25),
+    }
+    append_jsonl(log_path, summary)
+    return summary
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    pre_args, _ = pre_parser.parse_known_args(argv)
+    load_env_file(pre_args.config)
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=pre_args.config)
+    parser.add_argument("--once", action="store_true", help="run a single import pass")
+    parser.add_argument("--dry-run", action="store_true", help="plan imports without writing files")
+    parser.add_argument(
+        "--inbox",
+        type=Path,
+        default=Path(os.environ.get("FTP_KINDLE_INBOX", "/srv/ftp/kindle")),
+    )
+    parser.add_argument(
+        "--public-library",
+        type=Path,
+        default=Path(os.environ.get("KINDLE_POSTBOX_PUBLIC_LIBRARY", "/home/kindle/Bookshelf")),
+    )
+    parser.add_argument(
+        "--log",
+        type=Path,
+        default=Path(os.environ.get("FTP_KINDLE_LOG", str(DEFAULT_BASE / "logs" / "ftp-kindle-import.jsonl"))),
+    )
+    parser.add_argument(
+        "--extensions",
+        default=os.environ.get("KINDLE_POSTBOX_EXTENSIONS", ",".join(DEFAULT_EXTENSIONS)),
+    )
+    parser.add_argument(
+        "--min-age",
+        type=int,
+        default=int(os.environ.get("FTP_KINDLE_MIN_AGE_SECONDS", "30")),
+    )
+    args = parser.parse_args(argv)
+    args.extensions = parse_extensions(args.extensions)
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv or sys.argv[1:])
+    summary = import_once(
+        args.inbox,
+        args.public_library,
+        args.log,
+        args.extensions,
+        max(0, args.min_age),
+        args.dry_run,
+    )
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
