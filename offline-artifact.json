@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "owner": "arthexis/kindle-postbox",
+  "paths": [
+    "bin/ftp-kindle-import",
+    "bin/install-systemd",
+    "bin/kindle-postbox",
+    "config/ftp-kindle.env.template",
+    "config/postbox.env.template",
+    "systemd/kindle-ftp-import.path",
+    "systemd/kindle-ftp-import.service",
+    "systemd/kindle-ftp-import.timer",
+    "systemd/kindle-postbox.service"
+  ]
+}
