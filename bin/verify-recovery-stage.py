@@ -95,7 +95,7 @@ class Observation:
         self.observe(path, "dir")
         return names
 
-    def read(self, path, *, as_json=False):
+    def read(self, path, *, as_json=False, expected_sha256=None):
         st = self.observe(path, "file")
         if as_json and st.st_size > MAX_JSON:
             raise Deferred("json-bound")
@@ -121,6 +121,8 @@ class Observation:
             if stamp(os.fstat(stream.fileno())) != stamp(st) or size != st.st_size:
                 raise Deferred("stage-changed")
         self.observe(path, "file")
+        if expected_sha256 is not None and h.hexdigest() != expected_sha256:
+            raise Deferred("completion-receipt-digest-mismatch")
         if as_json:
             return json.loads(data, object_pairs_hook=unique,
                               parse_constant=lambda _: (_ for _ in ()).throw(Deferred("invalid-json-number")))
@@ -136,6 +138,13 @@ class Observation:
                 # not supported books. Do not follow or copy them.
                 st = child.lstat()
                 relative = child.relative_to(root).as_posix()
+                # The importer intentionally skips temporary names; a
+                # recovery boundary cannot silently accept an unfinished
+                # upload, even when its mtime exceeds the minimum age.
+                # Inspect ignored/hidden subtrees too: they may contain
+                # an uploader's staging directory.
+                if inbox and child.name.lower().endswith(TEMP_SUFFIXES):
+                    raise Deferred("pending-upload-marker")
                 if stat.S_ISDIR(st.st_mode):
                     self.observe(child, "dir")
                     dirs.add(relative)
@@ -181,7 +190,44 @@ def check_manifest(manifest, books):
             raise Deferred("manifest-content-mismatch")
 
 
-def verify(stage, *, extensions, min_age=30, timeout=120, now=None):
+
+def verify_completion(observed, inbox, expected_digest, expected_boundary):
+    """Bind an independently authenticated producer receipt to this stage.
+
+    The receipt must come from the owner's upload completion protocol, not
+    a retrospective scan or the importer. Exact digest and boundary are
+    supplied by an independently authorized caller. This structural check
+    does not authenticate that caller or establish a held producer scope.
+    """
+    if (not isinstance(expected_digest, str) or not SHA256.fullmatch(expected_digest)
+            or not isinstance(expected_boundary, str) or not SHA256.fullmatch(expected_boundary)):
+        raise Deferred("completion-receipt-binding-required")
+    path = observed.stage / "upload-completion.json"
+    st = observed.observe(path, "file")
+    if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise Deferred("private-completion-receipt-required")
+    document = observed.read(path, as_json=True, expected_sha256=expected_digest)
+    if (not isinstance(document, dict)
+            or set(document) != {"schema_version", "scope", "boundary_id", "completed"}
+            or type(document["schema_version"]) is not int or document["schema_version"] != 1
+            or document["scope"] != "kindle-ftp-completion"
+            or document["boundary_id"] != expected_boundary
+            or not isinstance(document["completed"], dict)):
+        raise Deferred("completion-receipt-invalid")
+    completed = document["completed"]
+    if set(completed) != set(inbox):
+        raise Deferred("completion-receipt-membership-mismatch")
+    for name, entry in completed.items():
+        if (not isinstance(entry, dict) or set(entry) != {"sha256", "size"}
+                or not isinstance(entry["sha256"], str) or not SHA256.fullmatch(entry["sha256"])
+                or type(entry["size"]) is not int or entry["size"] <= 0
+                or entry["sha256"] != inbox[name]["sha256"] or entry["size"] != inbox[name]["size"]):
+            raise Deferred("completion-receipt-content-mismatch")
+    return True
+
+
+def verify(stage, *, extensions, min_age=30, timeout=120, now=None,
+           completion_sha256=None, completion_boundary_id=None):
     if (not isinstance(extensions, (tuple, list)) or not extensions or len(extensions) > 100
             or any(not isinstance(ext, str) or not EXTENSION.fullmatch(ext) for ext in extensions)
             or len(set(extensions)) != len(extensions)
@@ -190,7 +236,14 @@ def verify(stage, *, extensions, min_age=30, timeout=120, now=None):
     extensions = tuple(extensions)
     observed = Observation(stage, timeout)
     stage = observed.stage
-    if {p.name for p in observed.children(stage)} != {"inbox", "public", "registry.json", "devices"}:
+    strict_completion = completion_sha256 is not None or completion_boundary_id is not None
+    expected_layout = {"inbox", "public", "registry.json", "devices"}
+    if strict_completion:
+        expected_layout.add("upload-completion.json")
+    actual_layout = {p.name for p in observed.children(stage)}
+    if actual_layout != expected_layout:
+        if "upload-completion.json" in (expected_layout ^ actual_layout):
+            raise Deferred("completion-receipt-binding-required")
         raise Deferred("stage-layout-mismatch")
     registry = observed.read(stage / "registry.json", as_json=True)
     if (not isinstance(registry, dict) or type(registry.get("version")) is not int
@@ -208,6 +261,9 @@ def verify(stage, *, extensions, min_age=30, timeout=120, now=None):
     if {p.name for p in observed.children(stage / "devices")} != set(devices):
         raise Deferred("registry-device-membership-mismatch")
     inbox, inbox_dirs, inbox_files = observed.files(stage / "inbox", extensions, inbox=True)
+    completion_bound = False
+    if strict_completion:
+        completion_bound = verify_completion(observed, inbox, completion_sha256, completion_boundary_id)
     public, public_dirs, public_files = observed.files(stage / "public", extensions)
     replay_dirs, replay_files = inbox_dirs | public_dirs, inbox_files | public_files
     # FTP and postbox copy plans compare relative names and can overwrite
@@ -255,6 +311,8 @@ def verify(stage, *, extensions, min_age=30, timeout=120, now=None):
             "pending_imports": len(set(inbox) - set(public)),
             "owner_library_books": owner_books, "backup_books": backup_books,
             "replay_conflict_free": True, "owner_manifest_verified": True,
+            "upload_completion_binding_verified": completion_bound,
+            "producer_completion_attested": False,
             "source_boundary_verified": False, "usb_delivery_verified": False,
             "activation_authorized": False}
 
@@ -266,10 +324,14 @@ def main(argv=None):
                    help="exact reviewed comma-separated configured extension list")
     p.add_argument("--min-age", required=True, type=int)
     p.add_argument("--timeout", type=float, default=120)
+    p.add_argument("--completion-sha256", help="independently authenticated producer receipt digest")
+    p.add_argument("--completion-boundary-id", help="independently reviewed producer boundary identifier")
     args = p.parse_args(argv)
     try:
         result = verify(args.stage, extensions=args.extensions.split(","),
-                        min_age=args.min_age, timeout=args.timeout)
+                        min_age=args.min_age, timeout=args.timeout,
+                        completion_sha256=args.completion_sha256,
+                        completion_boundary_id=args.completion_boundary_id)
     except Deferred as exc:
         result = {"status": "deferred", "reason": str(exc), "activation_authorized": False}
     except (OSError, TypeError, ValueError, RecursionError):
