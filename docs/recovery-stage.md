@@ -43,3 +43,28 @@ configuration, both FTP importer triggers (path and timer), postbox service,
 USB ownership and source consistency must be reviewed by the owner. Retain
 both original inputs and fail closed on replay conflicts. No service stop,
 deployment, activation or device access is authorized by this verifier.
+
+## Candidate installed selectors (not live observations)
+
+The source reviewed at `2ac2359144a6ab50d9cc9fa6baf18667fcdaa3e2`
+defines the following defaults. These are deliberately retained in the private
+owner repository; the public Box selection only records the unresolved owner
+obligation. Resolve installed environment overrides before actual capture.
+
+| Selector | Source default | Stage / restore role |
+|---|---|---|
+| FTP inbox | `/srv/ftp/kindle` | `inbox/` |
+| Public library | `/home/kindle/Bookshelf` | `public/` |
+| Registry | `/home/kindle/kindle-postbox/state/registry.json` | `registry.json` |
+| Per-device libraries and backups | `/home/kindle/kindle-postbox/devices` | `devices/` |
+| Postbox configuration | `/home/kindle/kindle-postbox/config/postbox.env` | protected config; separately restore and verify |
+| FTP configuration | `/home/kindle/kindle-postbox/config/ftp-kindle.env` | protected config; separately restore and verify |
+| Original Tome source | `/home/kindle/document.md` | source document; separately restore and verify |
+
+The owner source describes both `kindle-ftp-import.path` and
+`kindle-ftp-import.timer` activating `kindle-ftp-import.service`; the
+`kindle-postbox.service` continuously scans. A live owner-approved plan must
+drain these producers, preserve original trigger/service states and avoid
+interrupting FTP infrastructure used by unrelated work. A stable copy alone
+does not attest completion of an in-progress upload. The owner currently
+has no durable per-file delivery lineage with which to select conflict winners.
