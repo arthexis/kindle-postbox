@@ -1,0 +1,30 @@
+name: Recovery stage
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  recovery-stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run owner stage and actual importer replay tests offline
+        run: |
+          PYTHON="$(command -v python3)"
+          sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B -m unittest discover -s tests -p 'test_recovery_stage.py' -v
+      - name: Existing repository integrity tests
+        run: |
+          python3 -B - <<'PY'
+          import runpy
+          tests = runpy.run_path("tests/test_repo_integrity.py")
+          for name, test in sorted(tests.items()):
+              if name.startswith("test_") and callable(test):
+                  test()
+          PY
