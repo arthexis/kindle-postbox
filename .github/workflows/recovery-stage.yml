@@ -18,7 +18,7 @@ jobs:
       - name: Run owner stage and actual importer replay tests offline
         run: |
           PYTHON="$(command -v python3)"
-          sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B -m unittest discover -s tests -p 'test_recovery_stage.py' -v
+          sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B -m unittest discover -s tests -p 'test_recovery_*.py' -v
       - name: Existing repository integrity tests
         run: |
           python3 -B - <<'PY'
