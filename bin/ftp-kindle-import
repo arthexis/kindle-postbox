@@ -90,8 +90,6 @@ def newer_or_different(src: Path, dest: Path) -> bool:
         return False
     if src_stat.st_size != dest_stat.st_size:
         return True
-    if src_stat.st_mtime > dest_stat.st_mtime + 1:
-        return True
     return sha256_file(src) != sha256_file(dest)
 
 
@@ -113,13 +111,6 @@ def iter_files(root: Path) -> list[Path]:
                 continue
             files.append(path)
     return sorted(files)
-
-
-def append_jsonl(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(value, sort_keys=True))
-        handle.write("\n")
 
 
 def copy_if_stable(src: Path, dest: Path, dry_run: bool) -> str:
@@ -146,16 +137,18 @@ def copy_if_stable(src: Path, dest: Path, dry_run: bool) -> str:
                 shutil.copyfileobj(source_file, temp_file)
 
         after = src.stat()
-        if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
+        if (before.st_size != after.st_size or before.st_ino != after.st_ino
+                or before.st_mtime_ns != after.st_mtime_ns):
             return "changed_during_copy"
 
         with contextlib.suppress(OSError):
             shutil.copystat(src, tmp, follow_symlinks=False)
+        if tmp.stat().st_size != before.st_size:
+            raise OSError("short import")
         tmp.replace(dest)
         tmp = None
         return "imported"
-    except OSError as exc:
-        print(f"warning: failed to import {src} -> {dest}: {exc}", file=sys.stderr)
+    except OSError:
         return "failed"
     finally:
         if tmp is not None:
@@ -174,6 +167,7 @@ def import_once(
     at = dt.datetime.now().astimezone()
     counts: dict[str, int] = {}
     imported: list[str] = []
+    retry_after = None
 
     def bump(key: str) -> None:
         counts[key] = counts.get(key, 0) + 1
@@ -196,6 +190,8 @@ def import_once(
             continue
         age = at.timestamp() - stat.st_mtime
         if age < min_age_seconds:
+            delay = min_age_seconds - age + 0.1
+            retry_after = min(retry_after or delay, delay)
             bump("skipped_waiting_for_stable_upload")
             continue
 
@@ -204,7 +200,13 @@ def import_once(
             bump("unchanged")
             continue
 
+        # Do not roll a newer local edit back to an older inbox version.
+        if dest.exists() and dest.stat().st_mtime > stat.st_mtime + 1:
+            bump("conflict")
+            continue
         result = copy_if_stable(src, dest, dry_run)
+        if result == "changed_during_copy":
+            retry_after = min(retry_after or 30, max(1, min_age_seconds))
         bump(result)
         if result in {"imported", "would_import"}:
             imported.append(str(rel))
@@ -219,7 +221,7 @@ def import_once(
         "imported": imported[:25],
         "imported_truncated": max(0, len(imported) - 25),
     }
-    append_jsonl(log_path, summary)
+    summary["retry_after"] = retry_after
     return summary
 
 
@@ -272,7 +274,11 @@ def main(argv: list[str] | None = None) -> int:
         max(0, args.min_age),
         args.dry_run,
     )
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    if args.dry_run:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    if summary["action_counts"].get("failed") or summary["action_counts"].get("conflict"):
+        print("<3>operation=import error=copy", file=sys.stderr)
+        return 1
     return 0
 
 

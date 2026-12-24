@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Linux event loop shared by the two systemd services."""
+import ctypes
+import os
+from pathlib import Path
+import runpy
+import select
+import struct
+import sys
+import time
+
+ATTRIB, CLOSE_WRITE, MOVED_FROM, MOVED_TO = 4, 8, 64, 128
+CREATE, DELETE, DELETE_SELF, MOVE_SELF = 256, 512, 1024, 2048
+OVERFLOW, ISDIR, DONT_FOLLOW = 16384, 0x40000000, 0x02000000
+HEADER = struct.Struct("iIII")
+LIBC = ctypes.CDLL(None, use_errno=True)
+
+
+def checked(result):
+    if result < 0:
+        raise OSError(ctypes.get_errno(), "inotify")
+    return result
+
+
+def fail_walk(error):
+    raise error
+
+
+class Watches:
+    def __init__(self, root, extensions, signal_dir=None):
+        self.root = root
+        self.extensions = extensions
+        self.signal_dir = signal_dir
+        self.fd = None
+        self.reset()
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def reset(self):
+        # Keep the old descriptor until the replacement covers the full
+        # tree. A reconciliation immediately follows every rebuild.
+        fd = checked(LIBC.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC))
+        try:
+            self.signal = None
+            if self.signal_dir:
+                self.signal = checked(LIBC.inotify_add_watch(
+                    fd, os.fsencode(self.signal_dir), ATTRIB | CLOSE_WRITE | CREATE))
+            mask = (CLOSE_WRITE | MOVED_TO | MOVED_FROM | CREATE | DELETE |
+                    MOVE_SELF | DELETE_SELF | DONT_FOLLOW)
+            for directory, dirs, _ in os.walk(self.root, onerror=fail_walk):
+                checked(LIBC.inotify_add_watch(fd, os.fsencode(directory), mask))
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+        except Exception:
+            os.close(fd)
+            raise
+        self.close()
+        self.fd = fd
+
+    def read(self):
+        data = os.read(self.fd, 65536)
+        offset = 0
+        events = set()
+        while offset < len(data):
+            wd, mask, _, size = HEADER.unpack_from(data, offset)
+            offset += HEADER.size
+            name = os.fsdecode(data[offset:offset + size].rstrip(b"\0"))
+            offset += size
+            if mask & OVERFLOW:
+                events.update(("tree", "usb"))
+            elif wd == self.signal:
+                if name == "usb":
+                    events.add("usb")
+            elif mask & (MOVE_SELF | DELETE_SELF) or (
+                    mask & ISDIR and not name.startswith(".")):
+                events.add("tree")
+            elif (mask & (CLOSE_WRITE | MOVED_TO | MOVED_FROM | DELETE)
+                  and not name.startswith(".") and name.lower().endswith(self.extensions)):
+                events.add("book")
+        return events
+
+    def wait(self, deadline=None):
+        events = set()
+        while True:
+            remaining = None if deadline is None else max(0, deadline - time.monotonic())
+            if remaining == 0 or not select.select([self.fd], [], [], remaining)[0]:
+                return events
+            incoming = self.read()
+            if incoming and not events:
+                # Bound batching even during a continuous stream of uploads.
+                deadline = time.monotonic() + 0.75
+            events.update(incoming)
+
+
+def serve(watches, reconcile, ftp=False):
+    events = {"usb"}
+    connected = False
+    deadline = None
+    while True:
+        if "tree" in events:
+            watches.reset()
+            # A USB signal can race replacement of the watch descriptor.
+            if watches.signal_dir:
+                events.add("usb")
+        if ftp or connected or "usb" in events or not events:
+            connected, delay = reconcile()
+            deadline = None if delay is None else time.monotonic() + delay
+        events = watches.wait(deadline)
+
+
+def main(mode):
+    ftp = mode == "ftp-kindle-import"
+    module = runpy.run_path(str(Path(__file__).with_name(mode)))
+    args = module["parse_args"]([])
+    if ftp:
+        watches = Watches(args.inbox, args.extensions)
+
+        def reconcile():
+            summary = module["import_once"](args.inbox, args.public_library, args.log,
+                                            args.extensions, max(0, args.min_age), False)
+            counts = summary["action_counts"]
+            if counts.get("failed"):
+                raise OSError("import")
+            if counts.get("conflict"):
+                print("<3>operation=import error=newer_destination", file=sys.stderr)
+            return False, summary.get("retry_after")
+    else:
+        watches = Watches(args.public_library, args.extensions, Path("/run/kindle-postbox"))
+
+        def reconcile():
+            with module["single_instance_lock"](args.base):
+                summary = module["scan_once"](args)
+            return bool(summary["connected"]), None
+
+    try:
+        serve(watches, reconcile, ftp)
+    finally:
+        watches.close()
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1])
+    except Exception as error:
+        print(f"<3>operation={sys.argv[1]} error={type(error).__name__} "
+              f"errno={getattr(error, 'errno', None)}", file=sys.stderr)
+        sys.exit(1)

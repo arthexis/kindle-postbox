@@ -1,0 +1,2 @@
+# Signal only a running watcher. Removal lacks ID_* on some systems.
+SUBSYSTEM=="block", ACTION=="add|remove", DEVPATH=="*/usb[0-9]*/*", TEST=="/run/kindle-postbox", RUN+="/usr/bin/touch /run/kindle-postbox/usb"

@@ -4,13 +4,23 @@ Documentation=file:/home/kindle/kindle-postbox/README.md
 After=local-fs.target
 
 [Service]
-Type=oneshot
-User=kindle
-Group=kindle
-EnvironmentFile=/home/kindle/kindle-postbox/config/ftp-kindle.env
-ExecStart=/home/kindle/kindle-postbox/bin/ftp-kindle-import --once
+Type=simple
+Restart=on-failure
+RestartSec=5min
+StandardOutput=null
+StandardError=journal
+SyslogLevel=err
+LogRateLimitIntervalSec=1h
+LogRateLimitBurst=6
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
+User=kindle
+Group=kindle
+EnvironmentFile=/home/kindle/kindle-postbox/config/ftp-kindle.env
+ExecStart=/usr/bin/python3 -B /home/kindle/kindle-postbox/bin/watch-events ftp-kindle-import
 ReadOnlyPaths=/srv/ftp/kindle
-ReadWritePaths=/home/kindle/Bookshelf /home/kindle/kindle-postbox/logs
+ReadWritePaths=/home/kindle/Bookshelf
+
+[Install]
+WantedBy=multi-user.target

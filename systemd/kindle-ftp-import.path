@@ -1,9 +1,0 @@
-[Unit]
-Description=Watch the FTP Kindle inbox
-
-[Path]
-PathChanged=/srv/ftp/kindle
-Unit=kindle-ftp-import.service
-
-[Install]
-WantedBy=multi-user.target

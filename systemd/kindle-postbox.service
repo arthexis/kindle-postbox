@@ -5,13 +5,19 @@ After=local-fs.target
 
 [Service]
 Type=simple
-EnvironmentFile=/home/kindle/kindle-postbox/config/postbox.env
-ExecStart=/home/kindle/kindle-postbox/bin/kindle-postbox
 Restart=on-failure
-RestartSec=10
+RestartSec=5min
+StandardOutput=null
+StandardError=journal
+SyslogLevel=err
+LogRateLimitIntervalSec=1h
+LogRateLimitBurst=6
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
+RuntimeDirectory=kindle-postbox
+EnvironmentFile=/home/kindle/kindle-postbox/config/postbox.env
+ExecStart=/usr/bin/python3 -B /home/kindle/kindle-postbox/bin/watch-events kindle-postbox
 ReadWritePaths=/home/kindle/kindle-postbox /home/kindle/Bookshelf /media /mnt
 
 [Install]
