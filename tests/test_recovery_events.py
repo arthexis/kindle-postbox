@@ -241,3 +241,23 @@ class EventTests(unittest.TestCase):
             before = snapshot(restored)
             self.assert_idle()
             self.assertEqual(before, snapshot(restored))
+
+    def test_equal_time_public_delivery_survives_peer_exchange(self):
+        other = self.root / "other"
+        self.args.fake_mount.append(other)
+        devices = [self.docs, other / "documents"]
+        for index, directory in enumerate([*devices, self.public]):
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / "1.txt"
+            path.write_bytes(bytes([index]))
+            os.utime(path, (100, 100))
+
+        result = self.scan()
+        self.assertEqual(result["action_counts"]["public-library-to-kindle"], 2)
+        self.assertNotIn("connected-owner-library-to-kindle", result["action_counts"])
+        for directory in devices:
+            self.assertEqual((directory / "1.txt").read_bytes(), b"\x02")
+        retained = {p.read_bytes() for p in (self.root / "devices").rglob("1.txt")}
+        self.assertEqual(retained, {b"\x00", b"\x01", b"\x02"})
+        self.args.fake_mount.reverse()
+        self.assert_idle()

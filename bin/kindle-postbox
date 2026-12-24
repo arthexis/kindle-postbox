@@ -815,20 +815,27 @@ def scan_once(args: argparse.Namespace) -> dict[str, Any]:
         backup = {"backup-from-kindle", "retain-backup"}
         apply(a for a in initial_actions if a.reason in backup)
         apply(a for a in initial_actions if a.reason not in backup)
+        def index_deliveries():
+            for dev_id, mount in mounts_by_id.items():
+                paths = device_paths(base, dev_id)
+                docs = documents_dir(mount.target)
+                imports = []
+                for path in delivered:
+                    if path.is_relative_to(docs):
+                        plan_import(path, paths, path.relative_to(docs), imports)
+                apply(imports)
+            delivered.clear()
+
+        # Peer exchange must see the newly delivered bytes. Otherwise an
+        # equal-time stale peer can undo public delivery on every scan.
+        index_deliveries()
         if len(connected_ids) > 1:
             apply(mingle_connected_owner_libraries(base, connected_ids, registry, args.extensions))
             apply(push_mingled_libraries_to_kindles(base, mounts_by_id, args.extensions))
+            index_deliveries()
 
         for dev_id in connected_ids:
             paths = device_paths(base, dev_id)
-            # Finish indexing just the delivered paths in this pass. Keep
-            # the pre-delivery version in the private backup history.
-            docs = documents_dir(mounts_by_id[dev_id].target)
-            imports = []
-            for path in delivered:
-                if path.is_relative_to(docs):
-                    plan_import(path, paths, path.relative_to(docs), imports)
-            apply(imports)
             if update_manifest(paths["manifest"], paths["library"], args.extensions, args.dry_run):
                 chown_path(paths["manifest"], args.owner, args.group)
 
