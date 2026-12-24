@@ -15,7 +15,7 @@ Kindle separately, and keeps per-owner libraries under this directory.
 - Per-device backup: `/home/kindle/kindle-postbox/devices/<device-id>/backup/`
 - Per-owner library: `/home/kindle/kindle-postbox/devices/<device-id>/library/`
 - Preformatted Tome export: `/home/kindle/kindle-postbox/generated/kindle/DOCUMENT.txt`
-- Events log: `/home/kindle/kindle-postbox/logs/events.jsonl`
+- Volatile USB notification: `/run/kindle-postbox/usb`
 
 ## Sync Rules
 
@@ -41,15 +41,21 @@ The daemon never deletes books from a Kindle or from local libraries.
 
 ## FTP Kindle Inbox
 
-Anonymous local AP FTP clients can upload Kindle-readable documents into
-`/kindle`. The `kindle-ftp-import.path` watcher and
-`kindle-ftp-import.timer` run `/home/kindle/kindle-postbox/bin/ftp-kindle-import`,
-which waits until uploads are at least 30 seconds old, then atomically imports
-supported files into `/home/kindle/Bookshelf`.
+The unprivileged `kindle-ftp-import.service` watches the FTP inbox recursively.
+A stable supported upload is copied atomically to the public library, preserving
+subdirectories and leaving the original in place. The default age is 30 seconds.
+A newer conflicting destination is retained for owner review.
 
-The importer preserves subdirectories, skips hidden/temp/zero-byte files, and
-does not delete files from the FTP inbox. The normal Kindle postbox daemon then
-loads those public-library documents onto any connected Kindle.
+## Event-driven operation
+
+The systemd units run `bin/watch-events`. Direct CLI invocations now run one
+pass, including when `--once` is omitted. Use `--status` for durable registration
+and last observed connections or `--dry-run` for a private summary. The legacy
+scan interval and file log settings have no effect.
+
+Read [event handling and migration](docs/events.md) before changing a live
+installation. The previous timer and path units must be retired separately.
+The installer does not start or enable either service.
 
 ## Commands
 

@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-install -Dm0644 \
-  /home/kindle/kindle-postbox/systemd/kindle-postbox.service \
-  /etc/systemd/system/kindle-postbox.service
-
+cd /home/kindle/kindle-postbox
+for trigger in kindle-ftp-import.timer kindle-ftp-import.path; do
+  if systemctl is-active --quiet "$trigger" || systemctl is-enabled --quiet "$trigger"; then
+    echo "Retire legacy trigger $trigger before migration" >&2
+    exit 1
+  fi
+done
+install -Dm0644 -t /etc/systemd/system systemd/*.service
+install -Dm0644 -t /etc/udev/rules.d udev/90-kindle-postbox.rules
 systemctl daemon-reload
-systemctl enable --now kindle-postbox.service
-systemctl --no-pager status kindle-postbox.service
+udevadm control --reload-rules
+echo "Units installed. Review migration and acceptance before enabling services."

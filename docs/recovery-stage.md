@@ -33,8 +33,7 @@ The standalone verifier reports counts, not paths, identity labels, book
 names or content hashes. It never writes, launches the importer, mounts a
 device or performs an actual replay. The owner tests run the real importer
 on restored disposable inputs and verify repeat delivery is a no-op and the
-inbox and historical backups remain intact. The original normal sync behavior
-is intentionally unchanged.
+inbox and historical backups remain intact. See [event handling](events.md) for the current delivery and backup policy.
 
 ### Explicit FTP completion binding
 
@@ -86,7 +85,7 @@ control.
 This limited preflight does **not** establish complete source inventory,
 private configuration/Tome source restoration, source consistency under the
 FTP writer and postbox, or physical USB delivery. The actual installed
-configuration, both FTP importer triggers (path and timer), postbox service,
+configuration, the FTP watcher and any legacy path/timer units, postbox service,
 USB ownership and source consistency must be reviewed by the owner. Retain
 both original inputs and fail closed on replay conflicts. No service stop,
 deployment, activation or device access is authorized by this verifier.
@@ -108,7 +107,7 @@ obligation. Resolve installed environment overrides before actual capture.
 | FTP configuration | `/home/kindle/kindle-postbox/config/ftp-kindle.env` | protected config; separately restore and verify |
 | Original Tome source | `/home/kindle/document.md` | source document; separately restore and verify |
 
-The owner source describes both `kindle-ftp-import.path` and
+That historical revision describes both `kindle-ftp-import.path` and
 `kindle-ftp-import.timer` activating `kindle-ftp-import.service`; the
 `kindle-postbox.service` continuously scans. A live owner-approved plan must
 drain these producers, preserve original trigger/service states and avoid
