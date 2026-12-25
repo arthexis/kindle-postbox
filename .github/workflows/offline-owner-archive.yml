@@ -1,0 +1,37 @@
+name: Owner archive fixture
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  archive-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: owner
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: arthexis/gway-box
+          ref: 5d87fae6c10c017f57dedfafd757bbf4d93899d9
+          path: box
+          persist-credentials: false
+      - name: Verify exact committed contract twice without network
+        env:
+          REVISION: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C owner rev-parse HEAD)" = "$REVISION"
+          test "$(git -C box rev-parse HEAD)" = 5d87fae6c10c017f57dedfafd757bbf4d93899d9
+          target="$(mktemp -d)"
+          trap 'rm -rf -- "$target"' EXIT
+          PYTHON="$(command -v python3)"
+          sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B -c 'import socket; assert {n for _, n in socket.if_nameindex()} == {"lo"}'
+          for name in first second; do
+            sudo -n unshare --net -- runuser -u "$(id -un)" -- "$PYTHON" -B "$PWD/box/scripts/build-owner-archive.py" "$PWD/owner" "$target/$name.tar" --revision "$REVISION" --owner arthexis/kindle-postbox
+          done
+          cmp "$target/first.tar" "$target/second.tar"
+          echo 'Owner archive deterministic; no upload, extraction or runtime execution'
